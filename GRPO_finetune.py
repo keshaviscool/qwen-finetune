@@ -15,6 +15,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 from huggingface_hub import HfApi
+import re
 import tempfile
 
 api = HfApi()
@@ -67,6 +68,8 @@ import random
 random.seed(42)
 
 random.shuffle(dataset)
+# skip answers like 47%, 11:50, 2/3. after the shuffle, so the order still matches older checkpoints
+dataset = [d for d in dataset if re.fullmatch(r"-?\d*\.?\d+", d["answer"])]
 
 # %% [code] {"execution":{"iopub.status.busy":"2026-12-26T09:57:55.378865Z","iopub.execute_input":"2026-12-26T09:57:55.379075Z","iopub.status.idle":"2026-12-26T09:57:55.383334Z","shell.execute_reply.started":"2026-12-26T09:57:55.379055Z","shell.execute_reply":"2026-12-26T09:57:55.382668Z"}}
 split_idx = int(len(dataset) * TRAIN_EVAL_RATIO)
@@ -183,6 +186,8 @@ KL_BETA=0
 SAVE_EVERY=25
 EPS_CLIP = 0.2
 NUM_POLICY_UPDATES = 4
+NUM_STEPS = math.ceil(len(final_ds)/BATCH)
+RUN = f"num_policy_updates-{NUM_POLICY_UPDATES}-kl-beta-{KL_BETA}-batch-{BATCH}-rollouts-{ROLLOUTS}"
 
 
 def evaluate():
@@ -199,9 +204,25 @@ def save_checkpoint(folder, step, acc):
                           commit_message=f"{folder} | step {step} | eval_acc={acc:.4f}")
 
 
-best_acc = -1
-print(f"Step 0 | Eval accuracy: {evaluate():.2%}", flush=True)
-for i in range(math.ceil(len(final_ds)/BATCH)):
+def last_checkpoint():
+    """(step, best_acc) of the latest checkpoint with these settings, or (0, -1)."""
+    found = [re.fullmatch(rf"checkpoint-(\d+)-{re.escape(RUN)}/config\.json", f) for f in api.list_repo_files(GRPO_REPO)]
+    step = max((int(m.group(1)) for m in found if m), default=0)
+    if step == 0:
+        return 0, -1
+    # commits are newest first, so the first "best" one is the current best/
+    best = next(c.title for c in api.list_repo_commits(GRPO_REPO) if c.title.startswith("best | "))
+    return step, float(best.split("eval_acc=")[1])
+
+
+start_step, best_acc = last_checkpoint()
+if start_step:
+    print(f"Resuming from step {start_step} | Best so far: {best_acc:.2%}", flush=True)
+    # shortcut: AdamW state is not saved so it restarts from zero, upload optimizer.pt (~4GB) if resumes hurt training
+    llm.load_state_dict(load(GRPO_REPO, f"checkpoint-{start_step}-{RUN}")[0].state_dict())
+
+print(f"Step {start_step} | Eval accuracy: {evaluate():.2%}", flush=True)
+for i in range(start_step, NUM_STEPS):
     
     batch_ds = final_ds[i*BATCH: (i+1)*BATCH]
     qs = [format_q(q["question"]) for q in batch_ds]
@@ -270,7 +291,7 @@ for i in range(math.ceil(len(final_ds)/BATCH)):
             )
     
         print(
-        f"Step {i+1}/{math.ceil(len(final_ds)/BATCH)} | "
+        f"Step {i+1}/{NUM_STEPS} | "
         f"Update {update+1}/{NUM_POLICY_UPDATES} | "
         f"Clip fraction: {clip_fraction.item():.2%} | "
         f"Loss: {loss.item():.4f} | "
@@ -281,13 +302,14 @@ for i in range(math.ceil(len(final_ds)/BATCH)):
 )
 
     step = i + 1
-    if step % SAVE_EVERY == 0 or step == math.ceil(len(final_ds)/BATCH):
+    if step % SAVE_EVERY == 0 or step == NUM_STEPS:
         acc = evaluate()
         print(f"Step {step} | Eval accuracy: {acc:.2%} | Best so far: {max(acc, best_acc):.2%}", flush=True)
-        save_checkpoint(f"checkpoint-{step}-num_policy_updates-{NUM_POLICY_UPDATES}-kl-beta-{KL_BETA}-batch-{BATCH}-rollouts-{ROLLOUTS}", step, acc)
+        # best/ first: resume trusts that it is up to date with the last checkpoint
         if acc > best_acc:
             best_acc = acc
             save_checkpoint("best", step, acc)
+        save_checkpoint(f"checkpoint-{step}-{RUN}", step, acc)
 
 # %% [code] {"execution":{"iopub.status.busy":"2026-12-26T12:32:17.968227Z","iopub.execute_input":"2026-12-26T12:32:17.969095Z","iopub.status.idle":"2026-12-26T12:32:17.974417Z","shell.execute_reply.started":"2026-12-26T12:32:17.969065Z","shell.execute_reply":"2026-12-26T12:32:17.973651Z"}}
 
